@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build
+build/
+dist/
+*.so
+*.o
+*.a
+*.ninja
+
+# Environment
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Model weights
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.gguf
+*.onnx
+*.engine
+*.bin
+
+# Model cache
+.cache/
+huggingface/
+checkpoints/
+models/
+
+# Logs
+logs/*.log
+
+# IDE
+.vscode/
+.idea/
+.DS_Store
+
+# Temporary
+*.tmp
+*.swp
