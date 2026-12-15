@@ -4,9 +4,10 @@ import time
 import torch
 import torch.nn.functional as F
 
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-import miniinfer_cuda as ops
+from transformers import (
+    AutoModelForCausalLM,
+    AutoTokenizer,
+)
 
 
 class MiniQwen:
@@ -15,12 +16,29 @@ class MiniQwen:
         self,
         model_path="Qwen/Qwen2.5-0.5B-Instruct",
         backend="torch",
+        max_seq_len=2048,
     ):
+
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA is not available")
+
+        if backend not in ("torch", "cuda"):
+            raise ValueError("backend must be torch or cuda")
+
+        if max_seq_len <= 0:
+            raise ValueError("max_seq_len must be positive")
+
         self.device = "cuda"
         self.dtype = torch.float16
         self.backend = backend
+        self.max_seq_len = max_seq_len
 
-        # 只借助 Hugging Face 加载模型权重
+        # =====================================
+        # 1. Load Model
+        # =====================================
+
+        print("Loading model:", model_path)
+
         self.model = AutoModelForCausalLM.from_pretrained(
             model_path,
             torch_dtype=self.dtype,
@@ -33,208 +51,494 @@ class MiniQwen:
 
         self.config = self.model.config
 
+        # =====================================
+        # 2. Model Configuration
+        # =====================================
+
         self.h = self.config.num_attention_heads
+
         self.kv_h = self.config.num_key_value_heads
-        self.d = self.config.hidden_size // self.h
+
+        self.d = getattr(
+            self.config,
+            "head_dim",
+            self.config.hidden_size // self.h,
+        )
+
         self.groups = self.h // self.kv_h
+
+        if self.h % self.kv_h != 0:
+            raise ValueError("Invalid GQA configuration")
 
         self.eps = self.config.rms_norm_eps
 
+        # =====================================
+        # 3. Load Custom CUDA Operators
+        # =====================================
+
+        self.ops = None
+
+        if self.backend == "cuda":
+            try:
+                import miniinfer_cuda
+                self.ops = miniinfer_cuda
+
+            except ImportError as e:
+                raise RuntimeError(
+                    "Cannot import miniinfer_cuda. "
+                    "Please build the CUDA extension first."
+                ) from e
+
+        # =====================================
+        # 4. Initialize RoPE
+        # =====================================
+
+        theta = getattr(
+            self.config,
+            "rope_theta",
+            10000.0,
+        )
+
         self.inv_freq = 1.0 / (
-            self.config.rope_theta **
-            (
+            theta ** (
                 torch.arange(
-                    0, self.d, 2,
+                    0,
+                    self.d,
+                    2,
                     device=self.device,
                     dtype=torch.float32,
                 ) / self.d
             )
         )
 
+        # =====================================
+        # 5. Preallocated KV Cache
+        # =====================================
+
+        num_layers = len(self.model.model.layers)
+
+        print("Initializing KV Cache...")
+
+        self.k_cache = [
+            torch.empty(
+                (
+                    1,
+                    self.kv_h,
+                    self.max_seq_len,
+                    self.d,
+                ),
+                device=self.device,
+                dtype=self.dtype,
+            )
+            for _ in range(num_layers)
+        ]
+
+        self.v_cache = [
+            torch.empty(
+                (
+                    1,
+                    self.kv_h,
+                    self.max_seq_len,
+                    self.d,
+                ),
+                device=self.device,
+                dtype=self.dtype,
+            )
+            for _ in range(num_layers)
+        ]
+
+        cache_bytes = sum(
+            x.numel() * x.element_size()
+            for x in self.k_cache + self.v_cache
+        )
+
+        print(
+            f"KV Cache: {cache_bytes / 1024**2:.2f} MiB"
+        )
+
         self.reset_cache()
 
+    # =====================================
+    # 6. Reset KV Cache
+    # =====================================
+
     def reset_cache(self):
-        self.cache = [
-            None for _ in self.model.model.layers
-        ]
+
+        # 不重新分配显存
+        # 不需要清空整个 Tensor
+        # 只重置逻辑位置
+
         self.position = 0
 
-    # ================= RMSNorm =================
+    # =====================================
+    # 7. RMSNorm
+    # =====================================
 
     def rmsnorm(self, x, weight):
 
         if self.backend == "cuda":
-            return ops.rmsnorm(
+
+            return self.ops.rmsnorm(
                 x.float().contiguous(),
                 weight.float().contiguous(),
                 self.eps,
             ).to(x.dtype)
 
         z = x.float()
+
         z = z * torch.rsqrt(
-            z.square().mean(-1, keepdim=True)
-            + self.eps
+            z.square().mean(
+                dim=-1,
+                keepdim=True,
+            ) + self.eps
         )
+
         return z.to(x.dtype) * weight
 
-    # ================= RoPE =================
+    # =====================================
+    # 8. RoPE
+    # =====================================
 
     def rotate_half(self, x):
+
         a, b = x.chunk(2, dim=-1)
-        return torch.cat((-b, a), dim=-1)
+
+        return torch.cat(
+            (-b, a),
+            dim=-1,
+        )
 
     def rope(self, q, k, cos, sin):
-        q = q * cos + self.rotate_half(q) * sin
-        k = k * cos + self.rotate_half(k) * sin
+
+        q = (
+            q * cos
+            + self.rotate_half(q) * sin
+        )
+
+        k = (
+            k * cos
+            + self.rotate_half(k) * sin
+        )
+
         return q, k
 
-    # ================= GQA Attention =================
+    # =====================================
+    # 9. GQA Attention + Preallocated KV
+    # =====================================
 
-    def attention(self, x, layer, idx, cos, sin):
+    def attention(
+        self,
+        x,
+        layer,
+        idx,
+        cos,
+        sin,
+    ):
 
         B, L, _ = x.shape
+
         attn = layer.self_attn
 
+        start = self.position
+        end = start + L
+
+        if B != 1:
+            raise ValueError(
+                "Current KV Cache supports batch size 1"
+            )
+
+        if end > self.max_seq_len:
+            raise ValueError(
+                f"KV Cache overflow: {end} > "
+                f"{self.max_seq_len}"
+            )
+
+        # ---------------------------------
+        # QKV Projection
+        # ---------------------------------
+
         q = attn.q_proj(x).view(
-            B, L, self.h, self.d
+            B,
+            L,
+            self.h,
+            self.d,
         ).transpose(1, 2)
 
         k = attn.k_proj(x).view(
-            B, L, self.kv_h, self.d
+            B,
+            L,
+            self.kv_h,
+            self.d,
         ).transpose(1, 2)
 
         v = attn.v_proj(x).view(
-            B, L, self.kv_h, self.d
+            B,
+            L,
+            self.kv_h,
+            self.d,
         ).transpose(1, 2)
 
-        q, k = self.rope(q, k, cos, sin)
+        # ---------------------------------
+        # Apply RoPE
+        # ---------------------------------
 
-        # 基础连续 KV Cache
-        if self.cache[idx] is not None:
-            old_k, old_v = self.cache[idx]
+        q, k = self.rope(
+            q,
+            k,
+            cos,
+            sin,
+        )
 
-            k = torch.cat((old_k, k), dim=2)
-            v = torch.cat((old_v, v), dim=2)
+        # ---------------------------------
+        # Write Preallocated KV Cache
+        # ---------------------------------
 
-        self.cache[idx] = (k, v)
+        self.k_cache[idx][
+            :, :, start:end, :
+        ].copy_(k)
 
-        # GQA: 每个 KV Head 对应多个 Query Heads
+        self.v_cache[idx][
+            :, :, start:end, :
+        ].copy_(v)
+
+        # Read valid cache region
+        k = self.k_cache[idx][
+            :, :, :end, :
+        ]
+
+        v = self.v_cache[idx][
+            :, :, :end, :
+        ]
+
+        # ---------------------------------
+        # GQA
+        # ---------------------------------
+
         k = k.repeat_interleave(
-            self.groups, dim=1
+            self.groups,
+            dim=1,
         )
+
         v = v.repeat_interleave(
-            self.groups, dim=1
+            self.groups,
+            dim=1,
         )
+
+        # ---------------------------------
+        # Attention Scores
+        # ---------------------------------
 
         scores = (
             q @ k.transpose(-1, -2)
-        ) * self.d ** -0.5
+        ) * (self.d ** -0.5)
 
-        # Causal Mask：支持 Prefill 和 Decode
+        # ---------------------------------
+        # Causal Mask
+        # ---------------------------------
+
         q_pos = torch.arange(
-            self.position,
-            self.position + L,
-            device=x.device,
-        )
-        k_pos = torch.arange(
-            k.size(2),
+            start,
+            end,
             device=x.device,
         )
 
-        mask = k_pos[None, :] > q_pos[:, None]
+        k_pos = torch.arange(
+            end,
+            device=x.device,
+        )
+
+        mask = (
+            k_pos[None, :]
+            > q_pos[:, None]
+        )
 
         scores = scores.masked_fill(
-            mask, float("-inf")
+            mask,
+            float("-inf"),
         )
 
+        # ---------------------------------
+        # Softmax
+        # ---------------------------------
+
         if self.backend == "cuda":
-            probs = ops.softmax(
+
+            probs = self.ops.softmax(
                 scores.float().contiguous()
             ).to(q.dtype)
+
         else:
+
             probs = torch.softmax(
-                scores, dim=-1,
+                scores,
+                dim=-1,
                 dtype=torch.float32,
             ).to(q.dtype)
 
+        # ---------------------------------
+        # Attention Output
+        # ---------------------------------
+
         out = probs @ v
 
-        out = out.transpose(1, 2).reshape(
-            B, L, self.h * self.d
+        out = out.transpose(
+            1, 2
+        ).reshape(
+            B,
+            L,
+            self.h * self.d,
         )
 
         return attn.o_proj(out)
 
-    # ================= SwiGLU =================
+    # =====================================
+    # 10. SwiGLU MLP
+    # =====================================
 
     def mlp(self, x, layer):
+
         mlp = layer.mlp
 
-        gate = F.silu(mlp.gate_proj(x))
+        gate = F.silu(
+            mlp.gate_proj(x)
+        )
+
         up = mlp.up_proj(x)
 
-        return mlp.down_proj(gate * up)
+        return mlp.down_proj(
+            gate * up
+        )
 
-    # ================= Transformer Forward =================
+    # =====================================
+    # 11. Transformer Forward
+    # =====================================
 
     @torch.inference_mode()
     def forward(self, input_ids):
 
-        x = self.model.model.embed_tokens(input_ids)
+        if input_ids.ndim != 2:
+            raise ValueError(
+                "input_ids must have shape [B, L]"
+            )
 
-        length = input_ids.size(1)
+        B, L = input_ids.shape
+
+        if B != 1:
+            raise ValueError(
+                "Current implementation supports batch size 1"
+            )
+
+        if self.position + L > self.max_seq_len:
+            raise ValueError(
+                "Maximum sequence length exceeded"
+            )
+
+        # ---------------------------------
+        # Token Embedding
+        # ---------------------------------
+
+        x = self.model.model.embed_tokens(
+            input_ids
+        )
+
+        # ---------------------------------
+        # RoPE Position Embedding
+        # ---------------------------------
 
         pos = torch.arange(
             self.position,
-            self.position + length,
+            self.position + L,
             device=x.device,
             dtype=torch.float32,
         )
 
-        freq = torch.outer(pos, self.inv_freq)
-        emb = torch.cat((freq, freq), dim=-1)
+        freq = torch.outer(
+            pos,
+            self.inv_freq,
+        )
 
-        cos = emb.cos()[None, None].to(x.dtype)
-        sin = emb.sin()[None, None].to(x.dtype)
+        emb = torch.cat(
+            (freq, freq),
+            dim=-1,
+        )
+
+        cos = emb.cos()[
+            None, None
+        ].to(x.dtype)
+
+        sin = emb.sin()[
+            None, None
+        ].to(x.dtype)
+
+        # ---------------------------------
+        # Transformer Layers
+        # ---------------------------------
 
         for idx, layer in enumerate(
             self.model.model.layers
         ):
-            # Attention + Residual
-            residual = x
 
-            x = self.rmsnorm(
-                x, layer.input_layernorm.weight
-            )
+            # Attention Residual
 
-            x = residual + self.attention(
-                x, layer, idx, cos, sin
-            )
-
-            # FFN + Residual
             residual = x
 
             x = self.rmsnorm(
                 x,
-                layer.post_attention_layernorm.weight
+                layer.input_layernorm.weight,
             )
 
-            x = residual + self.mlp(x, layer)
+            x = residual + self.attention(
+                x,
+                layer,
+                idx,
+                cos,
+                sin,
+            )
+
+            # MLP Residual
+
+            residual = x
+
+            x = self.rmsnorm(
+                x,
+                layer.post_attention_layernorm.weight,
+            )
+
+            x = residual + self.mlp(
+                x,
+                layer,
+            )
+
+        # ---------------------------------
+        # Final RMSNorm
+        # ---------------------------------
 
         x = self.rmsnorm(
-            x, self.model.model.norm.weight
+            x,
+            self.model.model.norm.weight,
         )
 
-        self.position += length
+        # Update logical cache position
+        self.position += L
 
-        # 生成时仅计算最后一个位置的 logits
+        # Only calculate the last token logits
         return self.model.lm_head(
             x[:, -1:, :]
         )
 
+    # =====================================
+    # 12. Encode Prompt
+    # =====================================
+
     def encode(self, prompt):
+
         text = self.tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}],
+            [
+                {
+                    "role": "user",
+                    "content": prompt,
+                }
+            ],
             tokenize=False,
             add_generation_prompt=True,
         )
@@ -245,69 +549,146 @@ class MiniQwen:
             add_special_tokens=False,
         ).input_ids.to(self.device)
 
-    # ================= Text Generation =================
+    # =====================================
+    # 13. Autoregressive Generation
+    # =====================================
 
     @torch.inference_mode()
-    def generate(self, prompt, max_new_tokens=64):
+    def generate(
+        self,
+        prompt,
+        max_new_tokens=64,
+    ):
+
+        if max_new_tokens <= 0:
+            raise ValueError(
+                "max_new_tokens must be positive"
+            )
 
         self.reset_cache()
 
         ids = self.encode(prompt)
+
+        if (
+            ids.shape[1] + max_new_tokens - 1
+            > self.max_seq_len
+        ):
+            raise ValueError(
+                "Prompt + generation exceeds KV Cache capacity"
+            )
+
         generated = []
 
-        eos = self.model.generation_config.eos_token_id
-        stop_ids = set(
-            eos if isinstance(eos, list) else [eos]
+        eos = (
+            self.model.generation_config.eos_token_id
+        )
+
+        if eos is None:
+            stop_ids = set()
+        elif isinstance(eos, int):
+            stop_ids = {eos}
+        else:
+            stop_ids = set(eos)
+
+        # =================================
+        # Prefill
+        # =================================
+
+        torch.cuda.synchronize()
+
+        start = time.perf_counter()
+
+        logits = self.forward(ids)
+
+        next_id = logits[:, -1].argmax(
+            dim=-1,
+            keepdim=True,
         )
 
         torch.cuda.synchronize()
-        start = time.perf_counter()
 
-        # Prefill
-        logits = self.forward(ids)
-        next_id = logits[:, -1].argmax(
-            dim=-1, keepdim=True
-        )
-
-        first_token = next_id.item()
         ttft = time.perf_counter() - start
 
+        # =================================
         # Decode
+        # =================================
+
+        decode_start = time.perf_counter()
+
         for i in range(max_new_tokens):
 
             token = next_id.item()
+
             generated.append(token)
 
             if token in stop_ids:
                 break
 
             if i + 1 < max_new_tokens:
-                logits = self.forward(next_id)
+
+                logits = self.forward(
+                    next_id
+                )
+
                 next_id = logits[:, -1].argmax(
-                    dim=-1, keepdim=True
+                    dim=-1,
+                    keepdim=True,
                 )
 
         torch.cuda.synchronize()
-        elapsed = time.perf_counter() - start
+
+        end = time.perf_counter()
+
+        decode_elapsed = end - decode_start
+
+        total_elapsed = end - start
+
+        # =================================
+        # Decode Text
+        # =================================
 
         text = self.tokenizer.decode(
-            generated, skip_special_tokens=True
+            generated,
+            skip_special_tokens=True,
         )
 
         count = len(generated)
 
-        print("\nBackend:", self.backend)
+        # =================================
+        # Performance Statistics
+        # =================================
+
+        print("\n========== Mini-InferenceLab ==========")
+
+        print("Backend:", self.backend)
+
         print("Prompt tokens:", ids.numel())
+
         print("Generated tokens:", count)
-        print(f"TTFT: {ttft * 1000:.2f} ms")
+
+        print(
+            f"TTFT: {ttft * 1000:.2f} ms"
+        )
 
         if count > 1:
-            print(
-                f"TPOT: "
-                f"{(elapsed - ttft) * 1000 / (count - 1):.2f} ms"
+
+            tpot = (
+                decode_elapsed * 1000
+                / (count - 1)
             )
 
-        print(f"Throughput: {count / elapsed:.2f} tok/s")
+            print(
+                f"TPOT: {tpot:.2f} ms"
+            )
+
+        else:
+
+            print("TPOT: N/A")
+
+        print(
+            f"Throughput: "
+            f"{count / total_elapsed:.2f} tok/s"
+        )
 
         print(
             f"Peak allocated VRAM: "
@@ -317,12 +698,17 @@ class MiniQwen:
         return text
 
 
+# =========================================
+# 14. Main
+# =========================================
+
 def main():
+
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
         "--model",
-        default="Qwen/Qwen2.5-0.5B-Instruct"
+        default="Qwen/Qwen2.5-0.5B-Instruct",
     )
 
     parser.add_argument(
@@ -333,31 +719,48 @@ def main():
 
     parser.add_argument(
         "--prompt",
-        default="请简单解释什么是GPU并行计算。"
+        default="请简单解释什么是GPU并行计算。",
     )
 
     parser.add_argument(
-        "--max-tokens", type=int, default=64
+        "--max-tokens",
+        type=int,
+        default=64,
+    )
+
+    parser.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=2048,
     )
 
     args = parser.parse_args()
 
-    if args.max_tokens < 1:
-        parser.error("--max-tokens must be positive")
+    engine = MiniQwen(
+        model_path=args.model,
+        backend=args.backend,
+        max_seq_len=args.max_seq_len,
+    )
 
-    engine = MiniQwen(args.model, args.backend)
+    # Warmup
+    with torch.inference_mode():
 
-    # 简单预热
-    engine.forward(engine.encode("你好"))
-    torch.cuda.synchronize()
-    engine.reset_cache()
+        engine.forward(
+            engine.encode("你好")
+        )
+
+        torch.cuda.synchronize()
+
+        engine.reset_cache()
+
     torch.cuda.reset_peak_memory_stats()
 
     result = engine.generate(
-        args.prompt, args.max_tokens
+        args.prompt,
+        args.max_tokens,
     )
 
-    print("\n生成结果：")
+    print("\nGenerated text:")
     print(result)
 
 
