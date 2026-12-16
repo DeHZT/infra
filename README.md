@@ -1,4 +1,4 @@
-# Mini-InferenceLab
+# Mini-InferenceLab v0.2.0
 
 A lightweight LLM inference engine built from scratch
 for learning and experimenting with AI Infrastructure.
@@ -57,8 +57,8 @@ Experimental. Features and performance are under active development.
 - [x] Basic Transformer Inference
 - [x] INT8 / INT4 Weight Quantization
 - [x] Fused Quantized GEMV
-- [ ] Preallocated KV Cache
-- [ ] PagedAttention
+- [x] Preallocated KV Cache
+- [x] PagedAttention
 - [ ] Continuous Batching
 - [ ] FlashAttention
 - [ ] Speculative Decoding
