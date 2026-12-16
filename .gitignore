@@ -48,3 +48,15 @@ logs/*.log
 # Temporary
 *.tmp
 *.swp
+
+# Local backup files
+*.bak
+*.backup
+*.before_*
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Benchmark logs
+logs/
