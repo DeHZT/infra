@@ -72,25 +72,31 @@ class MiniQwen:
 
         self.eps = self.config.rms_norm_eps
 
+        self.num_layers = len(
+            self.model.model.layers
+        )
+
         # =====================================
-        # 3. Load Custom CUDA Operators
+        # 3. CUDA Operators
         # =====================================
 
         self.ops = None
 
         if self.backend == "cuda":
+
             try:
                 import miniinfer_cuda
                 self.ops = miniinfer_cuda
 
             except ImportError as e:
+
                 raise RuntimeError(
                     "Cannot import miniinfer_cuda. "
-                    "Please build the CUDA extension first."
+                    "Build the CUDA extension first."
                 ) from e
 
         # =====================================
-        # 4. Initialize RoPE
+        # 4. RoPE
         # =====================================
 
         theta = getattr(
@@ -112,12 +118,24 @@ class MiniQwen:
         )
 
         # =====================================
-        # 5. Preallocated KV Cache
+        # 5. KV Cache Configuration
         # =====================================
 
-        num_layers = len(self.model.model.layers)
+        self.cache_mode = "preallocated"
 
-        print("Initializing KV Cache...")
+        self.cache = None
+        self.k_cache = None
+        self.v_cache = None
+
+        self._allocate_preallocated_cache()
+
+        self.reset_cache()
+
+    # =====================================
+    # 6. Allocate Preallocated KV Cache
+    # =====================================
+
+    def _allocate_preallocated_cache(self):
 
         self.k_cache = [
             torch.empty(
@@ -130,7 +148,7 @@ class MiniQwen:
                 device=self.device,
                 dtype=self.dtype,
             )
-            for _ in range(num_layers)
+            for _ in range(self.num_layers)
         ]
 
         self.v_cache = [
@@ -144,34 +162,100 @@ class MiniQwen:
                 device=self.device,
                 dtype=self.dtype,
             )
-            for _ in range(num_layers)
+            for _ in range(self.num_layers)
         ]
 
-        cache_bytes = sum(
-            x.numel() * x.element_size()
-            for x in self.k_cache + self.v_cache
-        )
+    # =====================================
+    # 7. Switch Cache Mode
+    # =====================================
 
-        print(
-            f"KV Cache: {cache_bytes / 1024**2:.2f} MiB"
-        )
+    def set_cache_mode(self, mode):
+
+        if mode not in ("dynamic", "preallocated"):
+
+            raise ValueError(
+                "mode must be dynamic or preallocated"
+            )
+
+        if mode == self.cache_mode:
+
+            self.reset_cache()
+            return
+
+        torch.cuda.synchronize()
+
+        # Release old cache references
+        self.k_cache = None
+        self.v_cache = None
+        self.cache = None
+
+        gc_collected = None
+
+        torch.cuda.empty_cache()
+
+        self.cache_mode = mode
+
+        if mode == "dynamic":
+
+            # Each layer initially has no cache
+            self.cache = [
+                None for _ in range(self.num_layers)
+            ]
+
+        else:
+
+            # Allocate fixed-size GPU cache
+            self._allocate_preallocated_cache()
 
         self.reset_cache()
 
     # =====================================
-    # 6. Reset KV Cache
+    # 8. Reset Cache
     # =====================================
 
     def reset_cache(self):
 
-        # 不重新分配显存
-        # 不需要清空整个 Tensor
-        # 只重置逻辑位置
+        if self.cache_mode == "dynamic":
+
+            self.cache = [
+                None for _ in range(self.num_layers)
+            ]
+
+        # Preallocated mode does not need to
+        # clear the entire GPU tensors.
 
         self.position = 0
 
     # =====================================
-    # 7. RMSNorm
+    # 9. Cache Memory Statistics
+    # =====================================
+
+    def get_cache_memory_mb(self):
+
+        tensors = []
+
+        if self.cache_mode == "dynamic":
+
+            for item in self.cache:
+
+                if item is not None:
+                    tensors.extend(item)
+
+        else:
+
+            tensors = (
+                self.k_cache + self.v_cache
+            )
+
+        total_bytes = sum(
+            tensor.numel() * tensor.element_size()
+            for tensor in tensors
+        )
+
+        return total_bytes / 1024**2
+
+    # =====================================
+    # 10. RMSNorm
     # =====================================
 
     def rmsnorm(self, x, weight):
@@ -196,7 +280,7 @@ class MiniQwen:
         return z.to(x.dtype) * weight
 
     # =====================================
-    # 8. RoPE
+    # 11. RoPE
     # =====================================
 
     def rotate_half(self, x):
@@ -223,7 +307,7 @@ class MiniQwen:
         return q, k
 
     # =====================================
-    # 9. GQA Attention + Preallocated KV
+    # 12. Attention + KV Cache
     # =====================================
 
     def attention(
@@ -243,11 +327,13 @@ class MiniQwen:
         end = start + L
 
         if B != 1:
+
             raise ValueError(
-                "Current KV Cache supports batch size 1"
+                "Current implementation supports batch size 1"
             )
 
         if end > self.max_seq_len:
+
             raise ValueError(
                 f"KV Cache overflow: {end} > "
                 f"{self.max_seq_len}"
@@ -279,7 +365,7 @@ class MiniQwen:
         ).transpose(1, 2)
 
         # ---------------------------------
-        # Apply RoPE
+        # RoPE
         # ---------------------------------
 
         q, k = self.rope(
@@ -290,25 +376,52 @@ class MiniQwen:
         )
 
         # ---------------------------------
-        # Write Preallocated KV Cache
+        # Dynamic KV Cache
         # ---------------------------------
 
-        self.k_cache[idx][
-            :, :, start:end, :
-        ].copy_(k)
+        if self.cache_mode == "dynamic":
 
-        self.v_cache[idx][
-            :, :, start:end, :
-        ].copy_(v)
+            if self.cache[idx] is None:
 
-        # Read valid cache region
-        k = self.k_cache[idx][
-            :, :, :end, :
-        ]
+                self.cache[idx] = (k, v)
 
-        v = self.v_cache[idx][
-            :, :, :end, :
-        ]
+            else:
+
+                old_k, old_v = self.cache[idx]
+
+                k = torch.cat(
+                    (old_k, k),
+                    dim=2,
+                )
+
+                v = torch.cat(
+                    (old_v, v),
+                    dim=2,
+                )
+
+                self.cache[idx] = (k, v)
+
+        # ---------------------------------
+        # Preallocated KV Cache
+        # ---------------------------------
+
+        else:
+
+            self.k_cache[idx][
+                :, :, start:end, :
+            ].copy_(k)
+
+            self.v_cache[idx][
+                :, :, start:end, :
+            ].copy_(v)
+
+            k = self.k_cache[idx][
+                :, :, :end, :
+            ]
+
+            v = self.v_cache[idx][
+                :, :, :end, :
+            ]
 
         # ---------------------------------
         # GQA
@@ -392,7 +505,7 @@ class MiniQwen:
         return attn.o_proj(out)
 
     # =====================================
-    # 10. SwiGLU MLP
+    # 13. SwiGLU MLP
     # =====================================
 
     def mlp(self, x, layer):
@@ -410,13 +523,14 @@ class MiniQwen:
         )
 
     # =====================================
-    # 11. Transformer Forward
+    # 14. Transformer Forward
     # =====================================
 
     @torch.inference_mode()
     def forward(self, input_ids):
 
         if input_ids.ndim != 2:
+
             raise ValueError(
                 "input_ids must have shape [B, L]"
             )
@@ -424,17 +538,19 @@ class MiniQwen:
         B, L = input_ids.shape
 
         if B != 1:
+
             raise ValueError(
                 "Current implementation supports batch size 1"
             )
 
         if self.position + L > self.max_seq_len:
+
             raise ValueError(
                 "Maximum sequence length exceeded"
             )
 
         # ---------------------------------
-        # Token Embedding
+        # Embedding
         # ---------------------------------
 
         x = self.model.model.embed_tokens(
@@ -478,8 +594,6 @@ class MiniQwen:
             self.model.model.layers
         ):
 
-            # Attention Residual
-
             residual = x
 
             x = self.rmsnorm(
@@ -494,8 +608,6 @@ class MiniQwen:
                 cos,
                 sin,
             )
-
-            # MLP Residual
 
             residual = x
 
@@ -518,16 +630,15 @@ class MiniQwen:
             self.model.model.norm.weight,
         )
 
-        # Update logical cache position
+        # Update position after all layers
         self.position += L
 
-        # Only calculate the last token logits
         return self.model.lm_head(
             x[:, -1:, :]
         )
 
     # =====================================
-    # 12. Encode Prompt
+    # 15. Encode
     # =====================================
 
     def encode(self, prompt):
@@ -550,7 +661,7 @@ class MiniQwen:
         ).input_ids.to(self.device)
 
     # =====================================
-    # 13. Autoregressive Generation
+    # 16. Generate
     # =====================================
 
     @torch.inference_mode()
@@ -561,6 +672,7 @@ class MiniQwen:
     ):
 
         if max_new_tokens <= 0:
+
             raise ValueError(
                 "max_new_tokens must be positive"
             )
@@ -573,31 +685,29 @@ class MiniQwen:
             ids.shape[1] + max_new_tokens - 1
             > self.max_seq_len
         ):
+
             raise ValueError(
                 "Prompt + generation exceeds KV Cache capacity"
             )
 
         generated = []
 
-        eos = (
-            self.model.generation_config.eos_token_id
-        )
+        eos = self.model.generation_config.eos_token_id
 
         if eos is None:
             stop_ids = set()
+
         elif isinstance(eos, int):
             stop_ids = {eos}
+
         else:
             stop_ids = set(eos)
-
-        # =================================
-        # Prefill
-        # =================================
 
         torch.cuda.synchronize()
 
         start = time.perf_counter()
 
+        # Prefill
         logits = self.forward(ids)
 
         next_id = logits[:, -1].argmax(
@@ -609,10 +719,7 @@ class MiniQwen:
 
         ttft = time.perf_counter() - start
 
-        # =================================
         # Decode
-        # =================================
-
         decode_start = time.perf_counter()
 
         for i in range(max_new_tokens):
@@ -626,9 +733,7 @@ class MiniQwen:
 
             if i + 1 < max_new_tokens:
 
-                logits = self.forward(
-                    next_id
-                )
+                logits = self.forward(next_id)
 
                 next_id = logits[:, -1].argmax(
                     dim=-1,
@@ -643,10 +748,6 @@ class MiniQwen:
 
         total_elapsed = end - start
 
-        # =================================
-        # Decode Text
-        # =================================
-
         text = self.tokenizer.decode(
             generated,
             skip_special_tokens=True,
@@ -654,15 +755,13 @@ class MiniQwen:
 
         count = len(generated)
 
-        # =================================
-        # Performance Statistics
-        # =================================
-
         print("\n========== Mini-InferenceLab ==========")
 
         print("Backend:", self.backend)
 
-        print("Prompt tokens:", ids.numel())
+        print("Cache mode:", self.cache_mode)
+
+        print("Prompt tokens:", ids.shape[1])
 
         print("Generated tokens:", count)
 
@@ -677,9 +776,7 @@ class MiniQwen:
                 / (count - 1)
             )
 
-            print(
-                f"TPOT: {tpot:.2f} ms"
-            )
+            print(f"TPOT: {tpot:.2f} ms")
 
         else:
 
@@ -691,6 +788,11 @@ class MiniQwen:
         )
 
         print(
+            f"KV Cache Memory: "
+            f"{self.get_cache_memory_mb():.2f} MiB"
+        )
+
+        print(
             f"Peak allocated VRAM: "
             f"{torch.cuda.max_memory_allocated() / 1024**2:.2f} MiB"
         )
@@ -699,7 +801,7 @@ class MiniQwen:
 
 
 # =========================================
-# 14. Main
+# 17. Main
 # =========================================
 
 def main():
@@ -715,6 +817,12 @@ def main():
         "--backend",
         choices=["torch", "cuda"],
         default="torch",
+    )
+
+    parser.add_argument(
+        "--cache-mode",
+        choices=["dynamic", "preallocated"],
+        default="preallocated",
     )
 
     parser.add_argument(
@@ -742,16 +850,9 @@ def main():
         max_seq_len=args.max_seq_len,
     )
 
-    # Warmup
-    with torch.inference_mode():
-
-        engine.forward(
-            engine.encode("你好")
-        )
-
-        torch.cuda.synchronize()
-
-        engine.reset_cache()
+    engine.set_cache_mode(
+        args.cache_mode
+    )
 
     torch.cuda.reset_peak_memory_stats()
 
