@@ -1,40 +1,25 @@
-import math
-
-
 class BlockManager:
-    """
-    Manage physical KV Cache blocks.
 
-    This version manages block metadata only.
-    It does not allocate GPU KV tensors yet.
-    """
+    def __init__(self, num_blocks, block_size):
 
-    def __init__(self, num_blocks: int, block_size: int):
-
-        if num_blocks <= 0:
-            raise ValueError("num_blocks must be positive")
-
-        if block_size <= 0:
-            raise ValueError("block_size must be positive")
+        if num_blocks <= 0 or block_size <= 0:
+            raise ValueError("Invalid block configuration")
 
         self.num_blocks = num_blocks
         self.block_size = block_size
 
-        # Free physical blocks.
-        # pop() returns the smallest available block first.
         self.free_blocks = list(
             range(num_blocks - 1, -1, -1)
         )
 
-        # request_id -> physical block list
+        # Request ID -> physical block IDs
         self.block_tables = {}
 
-        # physical_block_id -> request_id
+        # Physical block ID -> set of request IDs
         self.block_owners = {}
 
-    # =====================================
-    # 1. Basic Statistics
-    # =====================================
+        # References held by the prefix cache
+        self.cache_refs = [0] * num_blocks
 
     @property
     def num_free_blocks(self):
@@ -44,20 +29,29 @@ class BlockManager:
     def num_used_blocks(self):
         return self.num_blocks - self.num_free_blocks
 
+    def ref_count(self, block_id):
+
+        if not 0 <= block_id < self.num_blocks:
+            raise IndexError("Invalid block ID")
+
+        owners = self.block_owners.get(
+            block_id, set()
+        )
+
+        return len(owners) + self.cache_refs[block_id]
+
     # =====================================
-    # 2. Allocate Blocks
+    # Allocation
     # =====================================
 
     def allocate_blocks(self, request_id, num_blocks):
 
         if num_blocks < 0:
-            raise ValueError("num_blocks cannot be negative")
+            raise ValueError("Invalid block count")
 
         if num_blocks > self.num_free_blocks:
             raise MemoryError(
-                f"Not enough free blocks: "
-                f"requested={num_blocks}, "
-                f"available={self.num_free_blocks}"
+                "Not enough free physical blocks"
             )
 
         if num_blocks == 0:
@@ -73,45 +67,99 @@ class BlockManager:
 
             block_id = self.free_blocks.pop()
 
+            self.block_owners[block_id] = {
+                request_id
+            }
+
             table.append(block_id)
-
-            self.block_owners[block_id] = request_id
-
             allocated.append(block_id)
 
         return allocated
 
-    # =====================================
-    # 3. Allocate by Token Count
-    # =====================================
-
     def allocate(self, request_id, num_tokens):
 
         if num_tokens < 0:
-            raise ValueError("num_tokens cannot be negative")
+            raise ValueError("Invalid token count")
 
-        required_blocks = math.ceil(
-            num_tokens / self.block_size
-        )
+        required = (
+            num_tokens + self.block_size - 1
+        ) // self.block_size
 
-        current_blocks = len(
+        current = len(
             self.block_tables.get(request_id, [])
         )
 
-        additional_blocks = (
-            required_blocks - current_blocks
-        )
+        if required > current:
 
-        if additional_blocks > 0:
             self.allocate_blocks(
                 request_id,
-                additional_blocks,
+                required - current,
             )
 
         return self.get_block_table(request_id)
 
     # =====================================
-    # 4. Get Block Table
+    # Prefix Cache References
+    # =====================================
+
+    def pin(self, block_id):
+
+        if self.ref_count(block_id) == 0:
+            raise ValueError("Cannot pin a free block")
+
+        self.cache_refs[block_id] += 1
+
+    def unpin(self, block_id):
+
+        self.ref_count(block_id)
+
+        if self.cache_refs[block_id] <= 0:
+            raise ValueError("Block is not pinned")
+
+        self.cache_refs[block_id] -= 1
+
+        self._release_if_unused(block_id)
+
+    # =====================================
+    # Shared Prefix
+    # =====================================
+
+    def attach_prefix(self, request_id, block_ids):
+
+        if request_id in self.block_tables:
+            raise ValueError(
+                "Request already has physical blocks"
+            )
+
+        blocks = list(block_ids)
+
+        if len(set(blocks)) != len(blocks):
+            raise ValueError("Duplicate prefix blocks")
+
+        # Validate everything before changing state.
+
+        for block_id in blocks:
+
+            self.ref_count(block_id)
+
+            if self.cache_refs[block_id] <= 0:
+                raise ValueError(
+                    "Only pinned prefix blocks can be shared"
+                )
+
+        if not blocks:
+            return
+
+        self.block_tables[request_id] = blocks
+
+        for block_id in blocks:
+
+            self.block_owners.setdefault(
+                block_id, set()
+            ).add(request_id)
+
+    # =====================================
+    # Address Mapping
     # =====================================
 
     def get_block_table(self, request_id):
@@ -120,10 +168,6 @@ class BlockManager:
             self.block_tables.get(request_id, [])
         )
 
-    # =====================================
-    # 5. Map Token Position
-    # =====================================
-
     def get_physical_block(
         self,
         request_id,
@@ -131,66 +175,65 @@ class BlockManager:
     ):
 
         if token_position < 0:
-            raise ValueError(
-                "token_position cannot be negative"
-            )
+            raise ValueError("Invalid token position")
 
-        logical_block = (
-            token_position // self.block_size
+        logical, offset = divmod(
+            token_position,
+            self.block_size,
         )
 
-        block_offset = (
-            token_position % self.block_size
-        )
+        table = self.get_block_table(request_id)
 
-        table = self.block_tables.get(
-            request_id, []
-        )
-
-        if logical_block >= len(table):
+        if logical >= len(table):
             raise IndexError(
-                f"Token position {token_position} "
-                f"has not been allocated"
+                "Token position has not been allocated"
             )
 
-        physical_block = table[logical_block]
-
-        return physical_block, block_offset
+        return table[logical], offset
 
     # =====================================
-    # 6. Free One Physical Block
+    # Release
     # =====================================
+
+    def _release_if_unused(self, block_id):
+
+        if self.ref_count(block_id) == 0:
+
+            self.block_owners.pop(
+                block_id, None
+            )
+
+            self.free_blocks.append(block_id)
 
     def free(self, block_id):
 
-        if block_id not in self.block_owners:
+        self.ref_count(block_id)
+
+        owners = self.block_owners.get(
+            block_id, set()
+        )
+
+        if len(owners) != 1:
             raise ValueError(
-                f"Block {block_id} is not allocated"
+                "Block must have exactly one request owner"
             )
 
-        request_id = self.block_owners[block_id]
+        request_id = next(iter(owners))
 
         table = self.block_tables[request_id]
 
-        # Only free the last logical block.
-        # This prevents gaps in the block table.
         if table[-1] != block_id:
             raise ValueError(
                 "Only the last logical block can be freed"
             )
 
         table.pop()
-
-        del self.block_owners[block_id]
-
-        self.free_blocks.append(block_id)
+        owners.remove(request_id)
 
         if not table:
             del self.block_tables[request_id]
 
-    # =====================================
-    # 7. Free Entire Request
-    # =====================================
+        self._release_if_unused(block_id)
 
     def free_request(self, request_id):
 
@@ -200,12 +243,14 @@ class BlockManager:
 
         for block_id in table:
 
-            del self.block_owners[block_id]
+            self.block_owners[block_id].remove(
+                request_id
+            )
 
-            self.free_blocks.append(block_id)
+            self._release_if_unused(block_id)
 
     # =====================================
-    # 8. Debug Information
+    # Debug Statistics
     # =====================================
 
     def print_status(self):
@@ -213,19 +258,25 @@ class BlockManager:
         print("\n========== BlockManager ==========")
 
         print("Total blocks:", self.num_blocks)
-
         print("Block size:", self.block_size)
-
         print("Free blocks:", self.num_free_blocks)
-
         print("Used blocks:", self.num_used_blocks)
-
-        print("Block tables:")
 
         for request_id, table in self.block_tables.items():
 
             print(
-                f"  Request {request_id}: {table}"
+                f"Request {request_id}: {table}"
             )
 
-        print("==================================\n")
+        print("Pinned blocks:")
+
+        for block_id, count in enumerate(
+            self.cache_refs
+        ):
+
+            if count > 0:
+
+                print(
+                    f"Block {block_id}: "
+                    f"ref_count={self.ref_count(block_id)}"
+                )
